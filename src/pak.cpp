@@ -54,6 +54,7 @@ void PakArchive::Close() {
         m_pFile = nullptr;
     }
     m_entries.clear();
+    m_detectedEncoding = FilenameEncoding::Auto;
 }
 
 bool PakArchive::ReadBytes(uint64_t offset, void* buffer, size_t size) const {
@@ -64,7 +65,7 @@ bool PakArchive::ReadBytes(uint64_t offset, void* buffer, size_t size) const {
     return std::fread(buffer, 1, size, m_pFile) == size;
 }
 
-bool PakArchive::Open(const fs::path& pakPath) {
+bool PakArchive::Open(const fs::path& pakPath, FilenameEncoding encoding) {
     Close();
     m_path = pakPath;
 
@@ -118,6 +119,17 @@ bool PakArchive::Open(const fs::path& pakPath) {
         return false;
     }
 
+    // Extract raw null-terminated entry names and determine archive filename encoding
+    std::vector<std::string> rawNames;
+    rawNames.reserve(rawEntries.size());
+    for (const auto& raw : rawEntries) {
+        const size_t nameLen = strnlen(raw.filename, sizeof(raw.filename));
+        rawNames.emplace_back(raw.filename, nameLen);
+    }
+
+    const bool autoDetect = (encoding == FilenameEncoding::Auto);
+    m_detectedEncoding = autoDetect ? DetectArchiveFilenameEncoding(rawNames) : encoding;
+
     // 3. Populate high-level entries
     m_entries.reserve(m_header.fileCount);
 
@@ -125,12 +137,10 @@ bool PakArchive::Open(const fs::path& pakPath) {
     GetAES256Key(HEADER_KEY_STR, headerKeyBytes);
     AES256ECB headerCipher(headerKeyBytes);
 
-    for (const auto& raw : rawEntries) {
+    for (size_t i = 0; i < rawEntries.size(); ++i) {
+        const auto& raw = rawEntries[i];
         PakEntry entry;
-        // Filename is null-terminated within 256 bytes
-        char nameBuf[257]{};
-        std::memcpy(nameBuf, raw.filename, 256);
-        entry.filename = nameBuf;
+        entry.filename = DecodePakFilename(rawNames[i], m_detectedEncoding, autoDetect);
         entry.compressedSize = raw.compressedSize;
         entry.uncompressedSize = raw.uncompressedSize;
         entry.offset = raw.offset;
@@ -270,16 +280,17 @@ bool PakArchive::UnpackAll(const fs::path& outputDir, const std::string& filter)
 
         std::vector<uint8_t> data;
         if (!ExtractFile(entry, data)) {
-            std::cerr << "[-] Error extracting: " << entry.filename << "\n";
+            PrintErr("[-] Error extracting: " + entry.filename + "\n");
             continue;
         }
 
-        // Sanitize path:
+        // Sanitize UTF-8 path:
         // 1. Strip drive letter if present (e.g. C:)
         // 2. Strip leading slashes/backslashes so std::filesystem does not resolve to drive root
         // 3. Prevent directory traversal attacks (.. and .)
         std::string cleanName = entry.filename;
-        if (cleanName.size() >= 2 && cleanName[1] == ':' && std::isalpha(static_cast<unsigned char>(cleanName[0]))) {
+        if (cleanName.size() >= 2 && cleanName[1] == ':' &&
+            ((cleanName[0] >= 'A' && cleanName[0] <= 'Z') || (cleanName[0] >= 'a' && cleanName[0] <= 'z'))) {
             cleanName = cleanName.substr(2);
         }
 
@@ -289,59 +300,78 @@ bool PakArchive::UnpackAll(const fs::path& outputDir, const std::string& filter)
         }
         cleanName = cleanName.substr(startPos);
 
+        // Safe in UTF-8 because 0x5C ('\\') never appears in multi-byte sequences
         for (char& c : cleanName) {
             if (c == '\\') c = '/';
         }
 
-        fs::path relPath(cleanName);
+        fs::path relPath = Utf8ToPath(cleanName);
         fs::path sanitizedRelPath;
         for (const auto& part : relPath) {
-            if (part == ".." || part == ".") continue;
+            if (part.empty() || part == ".." || part == "." || part == "/" || part == "\\") {
+                continue;
+            }
             sanitizedRelPath /= part;
         }
 
         if (sanitizedRelPath.empty()) {
-            std::cerr << "[-] Skipping invalid entry filename: " << entry.filename << "\n";
+            PrintErr("[-] Skipping invalid entry filename: " + entry.filename + "\n");
             continue;
         }
 
         fs::path outFilePath = outputDir / sanitizedRelPath;
-        fs::create_directories(outFilePath.parent_path());
+        if (!outFilePath.parent_path().empty()) {
+            fs::create_directories(outFilePath.parent_path());
+        }
 
-        std::ofstream outFile(outFilePath, std::ios::binary);
-        if (outFile.is_open()) {
-            outFile.write(reinterpret_cast<const char*>(data.data()), data.size());
-            outFile.close();
+        FILE* outFile = PortableFileOpen(outFilePath, "wb");
+        if (outFile) {
+            bool writeOk = data.empty() || (std::fwrite(data.data(), 1, data.size(), outFile) == data.size());
+            std::fclose(outFile);
+            if (!writeOk) {
+                PrintErr("[-] Failed to write complete data: " + PathToUtf8(outFilePath) + "\n");
+                continue;
+            }
             count++;
 
-            std::cout << "[" << (i + 1) << "/" << total << "] Extracted: " << entry.filename;
+            std::stringstream ss;
+            ss << "[" << (i + 1) << "/" << total << "] Extracted: " << entry.filename;
             if (entry.isEncrypted) {
-                std::cout << " [Enc: 0x" << std::hex << std::uppercase << entry.keyId << std::dec << "]";
+                ss << " [Enc: 0x" << std::hex << std::uppercase << entry.keyId << std::dec << "]";
             } else {
-                std::cout << " [Unencrypted]";
+                ss << " [Unencrypted]";
             }
-            std::cout << " (" << data.size() << " bytes)\n";
+            ss << " (" << data.size() << " bytes)\n";
+            PrintOut(ss.str());
         } else {
-            std::cerr << "[-] Failed to write: " << outFilePath.string() << "\n";
+            PrintErr("[-] Failed to write: " + PathToUtf8(outFilePath) + "\n");
         }
     }
 
-    std::cout << "\nUnpacking complete! Extracted " << count << " files.\n";
+    PrintOut("\nUnpacking complete! Extracted " + std::to_string(count) + " files.\n");
     return true;
 }
 
 void PakArchive::PrintInfo() const {
-    std::cout << "Archive:      " << m_path.string() << "\n";
-    std::cout << "Version:      " << m_header.version << "\n";
-    std::cout << "File Count:   " << m_header.fileCount << "\n";
-    std::cout << "Table Offset: 0x" << std::hex << std::uppercase << m_header.tableOffset
-              << std::dec << " (" << m_header.tableOffset << " bytes)\n";
+    std::stringstream ss;
+    ss << "Archive:      " << PathToUtf8(m_path) << "\n";
+    ss << "Version:      " << m_header.version << "\n";
+    ss << "File Count:   " << m_header.fileCount << "\n";
+    ss << "Table Offset: 0x" << std::hex << std::uppercase << m_header.tableOffset
+       << std::dec << " (" << m_header.tableOffset << " bytes)\n";
+    if (m_detectedEncoding != FilenameEncoding::Auto) {
+        ss << "Filename Enc: " << FilenameEncodingName(m_detectedEncoding) << "\n";
+    }
+    PrintOut(ss.str());
 }
 
 void PakArchive::List(const std::string& filter) const {
     PrintInfo();
-    std::cout << "Offset      Comp Size     Orig Size     Status          Filename\n";
-    std::cout << "--------------------------------------------------------------------------------\n";
+    std::stringstream header;
+    header << "Offset      Comp Size     Orig Size     Status          Filename\n"
+           << "--------------------------------------------------------------------------------\n";
+    PrintOut(header.str());
+
     for (const auto& e : m_entries) {
         if (!MatchesFilter(e.filename, filter)) continue;
 
@@ -352,11 +382,13 @@ void PakArchive::List(const std::string& filter) const {
             status = ss.str();
         }
 
-        std::cout << "0x" << std::hex << std::right << std::setw(8) << std::setfill('0') << e.offset << std::dec << "  "
-                  << std::left << std::setw(14) << std::setfill(' ') << e.compressedSize
-                  << std::setw(14) << e.uncompressedSize
-                  << std::setw(16) << status
-                  << e.filename << "\n";
+        std::stringstream row;
+        row << "0x" << std::hex << std::right << std::setw(8) << std::setfill('0') << e.offset << std::dec << "  "
+            << std::left << std::setw(14) << std::setfill(' ') << e.compressedSize
+            << std::setw(14) << e.uncompressedSize
+            << std::setw(16) << status
+            << e.filename << "\n";
+        PrintOut(row.str());
     }
 }
 
@@ -365,31 +397,53 @@ bool PakArchive::Pack(
     const fs::path& pakPath,
     bool encrypt,
     uint32_t keyId,
-    bool oldFormat
+    bool oldFormat,
+    FilenameEncoding encoding
 ) {
     if (!fs::exists(sourceDir) || !fs::is_directory(sourceDir)) {
-        std::cerr << "[-] Source directory does not exist: " << sourceDir.string() << "\n";
+        PrintErr("[-] Source directory does not exist: " + PathToUtf8(sourceDir) + "\n");
         return false;
     }
 
     std::vector<fs::path> filePaths;
+    std::vector<std::string> utf8RelNames;
+    bool hasNonAsciiNames = false;
+
     for (const auto& entry : fs::recursive_directory_iterator(sourceDir)) {
         if (entry.is_regular_file()) {
             filePaths.push_back(entry.path());
+            std::string relUtf8 = PathToUtf8(fs::relative(entry.path(), sourceDir));
+            // Convert to Windows backslashes as expected by Dragon Nest engine
+            for (char& c : relUtf8) {
+                if (c == '/') c = '\\';
+            }
+            if (!IsPureAscii(relUtf8)) {
+                hasNonAsciiNames = true;
+            }
+            utf8RelNames.push_back(std::move(relUtf8));
         }
     }
 
-    std::cout << "Packing " << filePaths.size() << " files into '" << pakPath.string() << "'...\n";
-    if (!encrypt || oldFormat) {
-        std::cout << "[i] Packing Mode: Old / Unencrypted (Version " << (oldFormat ? "10" : "11") << ", Standard Deflate)\n";
-    } else {
-        std::cout << "[i] Packing Mode: Modern Encrypted (Version 11, AES-256 Key ID: 0x"
-                  << std::hex << std::uppercase << keyId << std::dec << ")\n";
+    FilenameEncoding targetEncoding = ChoosePackFilenameEncoding(utf8RelNames, encoding);
+
+    {
+        std::stringstream ss;
+        ss << "Packing " << filePaths.size() << " files into '" << PathToUtf8(pakPath) << "'...\n";
+        if (!encrypt || oldFormat) {
+            ss << "[i] Packing Mode: Old / Unencrypted (Version " << (oldFormat ? "10" : "11") << ", Standard Deflate)\n";
+        } else {
+            ss << "[i] Packing Mode: Modern Encrypted (Version 11, AES-256 Key ID: 0x"
+               << std::hex << std::uppercase << keyId << std::dec << ")\n";
+        }
+        if (hasNonAsciiNames || encoding != FilenameEncoding::Auto) {
+            ss << "[i] Filename Encoding: " << FilenameEncodingName(targetEncoding) << "\n";
+        }
+        PrintOut(ss.str());
     }
 
     FILE* pOut = PortableFileOpen(pakPath, "wb");
     if (!pOut) {
-        std::cerr << "[-] Failed to create output file: " << pakPath.string() << "\n";
+        PrintErr("[-] Failed to create output file: " + PathToUtf8(pakPath) + "\n");
         return false;
     }
 
@@ -416,36 +470,59 @@ bool PakArchive::Pack(
     rawTable.reserve(filePaths.size());
 
     // 1. Write file payloads
-    for (const auto& filePath : filePaths) {
-        fs::path relPath = fs::relative(filePath, sourceDir);
-        std::string relName = relPath.string();
-        // Convert to Windows backslashes as expected by Dragon Nest engine
-        for (char& c : relName) {
-            if (c == '/') c = '\\';
+    for (size_t i = 0; i < filePaths.size(); ++i) {
+        const fs::path& filePath = filePaths[i];
+        const std::string& relUtf8 = utf8RelNames[i];
+
+        bool usedFallback = false;
+        std::string encodedRelName = EncodePakFilename(relUtf8, targetEncoding, &usedFallback);
+        if (usedFallback) {
+            PrintErr("[-] Warning: Entry cannot be represented in " +
+                     std::string(FilenameEncodingName(targetEncoding)) +
+                     ", falling back to UTF-8: " + relUtf8 + "\n");
         }
 
-        std::ifstream inFile(filePath, std::ios::binary | std::ios::ate);
-        if (!inFile.is_open()) {
-            std::cerr << "[-] Warning: Failed to open " << filePath.string() << ", skipping.\n";
+        if (encodedRelName.size() >= sizeof(PakEntryRaw::filename)) {
+            PrintErr("[-] Warning: Path exceeds 255-byte PAK limit (" +
+                     std::to_string(encodedRelName.size()) + " bytes), skipping: " + relUtf8 + "\n");
             continue;
         }
 
-        std::streamsize uncompSize = inFile.tellg();
-        inFile.seekg(0, std::ios::beg);
+        FILE* inFile = PortableFileOpen(filePath, "rb");
+        if (!inFile) {
+            PrintErr("[-] Warning: Failed to open " + PathToUtf8(filePath) + ", skipping.\n");
+            continue;
+        }
 
-        std::vector<uint8_t> plainData(static_cast<size_t>(uncompSize));
-        inFile.read(reinterpret_cast<char*>(plainData.data()), uncompSize);
-        inFile.close();
+        PortableFileSeek64(inFile, 0, SEEK_END);
+        int64_t uncompSize64 = PortableFileTell64(inFile);
+        if (uncompSize64 < 0) {
+            std::fclose(inFile);
+            PrintErr("[-] Warning: Failed to determine size of " + PathToUtf8(filePath) + ", skipping.\n");
+            continue;
+        }
+        PortableFileSeek64(inFile, 0, SEEK_SET);
+
+        size_t uncompSize = static_cast<size_t>(uncompSize64);
+        std::vector<uint8_t> plainData(uncompSize);
+        if (uncompSize > 0 && std::fread(plainData.data(), 1, uncompSize, inFile) != uncompSize) {
+            std::fclose(inFile);
+            PrintErr("[-] Warning: Failed to read " + PathToUtf8(filePath) + ", skipping.\n");
+            continue;
+        }
+        std::fclose(inFile);
 
         // Compress with zlib
         mz_ulong compBound = mz_compressBound(static_cast<mz_ulong>(uncompSize));
         std::vector<uint8_t> compBuffer(compBound);
         mz_ulong actualCompLen = compBound;
+        const unsigned char emptyByte = 0;
+        const unsigned char* srcPtr = plainData.empty() ? &emptyByte : plainData.data();
 
-        int status = mz_compress(
+        mz_compress(
             compBuffer.data(),
             &actualCompLen,
-            plainData.data(),
+            srcPtr,
             static_cast<mz_ulong>(uncompSize)
         );
 
@@ -482,7 +559,8 @@ bool PakArchive::Pack(
         std::fwrite(finalPayload.data(), 1, finalPayload.size(), pOut);
 
         PakEntryRaw rawEntry{};
-        SafeStrCopy(rawEntry.filename, sizeof(rawEntry.filename), relName.c_str());
+        std::memcpy(rawEntry.filename, encodedRelName.data(), encodedRelName.size());
+        rawEntry.filename[encodedRelName.size()] = '\0';
         rawEntry.compressedSize = static_cast<uint32_t>(finalPayload.size());
         rawEntry.uncompressedSize = static_cast<uint32_t>(uncompSize);
         rawEntry.reserved = rawEntry.compressedSize;
@@ -511,7 +589,7 @@ bool PakArchive::Pack(
     std::fwrite(&finalHdr, 1, sizeof(finalHdr), pOut);
     std::fclose(pOut);
 
-    std::cout << "[+] Packing completed successfully! Output: " << pakPath.string() << "\n";
+    PrintOut("[+] Packing completed successfully! Output: " + PathToUtf8(pakPath) + "\n");
     return true;
 }
 

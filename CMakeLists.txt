@@ -29,6 +29,7 @@ set(SOURCES
     src/pak.cpp
     src/crypto.cpp
     src/key_extractor.cpp
+    src/encoding.cpp
     src/miniz.c
 )
 
@@ -37,6 +38,7 @@ set(HEADERS
     src/crypto.h
     src/key_table.h
     src/key_extractor.h
+    src/encoding.h
     src/miniz.h
 )
 
@@ -46,10 +48,14 @@ target_include_directories(dnpacker PRIVATE src)
 
 # Platform-specific dependencies
 if(WIN32)
-    target_link_libraries(dnpacker PRIVATE bcrypt user32)
+    target_link_libraries(dnpacker PRIVATE bcrypt user32 shell32)
     target_compile_definitions(dnpacker PRIVATE _CRT_SECURE_NO_WARNINGS)
+    if(MSVC)
+        target_compile_options(dnpacker PRIVATE /utf-8)
+    endif()
 else()
-    target_link_libraries(dnpacker PRIVATE pthread)
+    find_package(Iconv REQUIRED)
+    target_link_libraries(dnpacker PRIVATE pthread Iconv::Iconv)
 endif()
 
 # Output binary names

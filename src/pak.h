@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include "key_table.h"
+#include "encoding.h"
 
 namespace DragonNest {
 
@@ -48,7 +49,10 @@ public:
     PakArchive(const PakArchive&) = delete;
     PakArchive& operator=(const PakArchive&) = delete;
 
-    bool Open(const std::filesystem::path& pakPath);
+    bool Open(
+        const std::filesystem::path& pakPath,
+        FilenameEncoding encoding = FilenameEncoding::Auto
+    );
     void Close();
 
     bool UnpackAll(const std::filesystem::path& outputDir, const std::string& filter = "");
@@ -62,19 +66,22 @@ public:
         const std::filesystem::path& pakPath,
         bool encrypt = true,
         uint32_t keyId = DEFAULT_DATA_KEY_ID,
-        bool oldFormat = false
+        bool oldFormat = false,
+        FilenameEncoding encoding = FilenameEncoding::Auto
     );
 
     const std::vector<PakEntry>& GetEntries() const { return m_entries; }
     uint32_t GetVersion() const { return m_header.version; }
     uint32_t GetFileCount() const { return m_header.fileCount; }
     uint32_t GetTableOffset() const { return m_header.tableOffset; }
+    FilenameEncoding GetDetectedEncoding() const { return m_detectedEncoding; }
 
 private:
     std::filesystem::path m_path;
     FILE* m_pFile = nullptr;
     PakHeaderRaw m_header{};
     std::vector<PakEntry> m_entries;
+    FilenameEncoding m_detectedEncoding = FilenameEncoding::Auto;
 
     bool ReadBytes(uint64_t offset, void* buffer, size_t size) const;
 };
